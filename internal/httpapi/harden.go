@@ -25,10 +25,12 @@ type hardenWorkloadResult struct {
 	Name      string      `json:"name"`
 	Plan      harden.Plan `json:"plan"`
 	Applied   bool        `json:"applied"`
+	Error     string      `json:"error,omitempty"` // non-empty if patching this specific workload failed
 }
 
 type hardenResponse struct {
 	Results []hardenWorkloadResult `json:"results"`
+	Errors  []string               `json:"errors,omitempty"` // namespace-level failures (e.g. listing failed)
 }
 
 // workloadHandle abstracts over Deployment/StatefulSet/DaemonSet — the
@@ -69,12 +71,16 @@ func (s *Server) handleHardenCreate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	var results []hardenWorkloadResult
+	var nsErrors []string
 	for _, ns := range req.Namespaces {
 		handles, err := s.listWorkloads(ctx, ns)
 		if err != nil {
 			s.logger.Error("failed to list workloads for hardening", "namespace", ns, "error", err)
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list workloads in namespace %q", ns))
-			return
+			// Record and move on to the next namespace rather than
+			// discarding every result already collected from earlier
+			// namespaces in this same request.
+			nsErrors = append(nsErrors, fmt.Sprintf("namespace %q: failed to list workloads: %v", ns, err))
+			continue
 		}
 
 		for _, h := range handles {
@@ -92,8 +98,12 @@ func (s *Server) handleHardenCreate(w http.ResponseWriter, r *http.Request) {
 					return h.update(ctx, patched)
 				}); err != nil {
 					s.logger.Error("failed to apply hardening patch", "kind", h.kind, "namespace", h.namespace, "name", h.name, "error", err)
-					writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to patch %s/%s/%s", h.kind, h.namespace, h.name))
-					return
+					// One workload failing to patch shouldn't hide whether other
+					// workloads in this same request already succeeded — record
+					// the failure against this specific result and keep going.
+					result.Error = fmt.Sprintf("failed to patch: %v", err)
+					results = append(results, result)
+					continue
 				}
 				result.Applied = true
 			}
@@ -101,7 +111,7 @@ func (s *Server) handleHardenCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, hardenResponse{Results: results})
+	writeJSON(w, http.StatusOK, hardenResponse{Results: results, Errors: nsErrors})
 }
 
 // listWorkloads gathers every Deployment, StatefulSet, and DaemonSet in ns

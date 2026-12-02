@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,8 +30,10 @@ var protectedNamespaces = map[string]bool{
 }
 
 type isolateResponse struct {
-	ID       string   `json:"id"`
-	Warnings []string `json:"warnings,omitempty"`
+	ID                string   `json:"id"`
+	AppliedNamespaces []string `json:"appliedNamespaces,omitempty"` // which side(s) were actually created/updated
+	Warnings          []string `json:"warnings,omitempty"`
+	Errors            []string `json:"errors,omitempty"` // non-empty if one side applied but the other failed
 }
 
 type isolateListEntry struct {
@@ -69,32 +72,50 @@ func (s *Server) handleIsolateCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var appliedNamespaces []string
+	var applyErrors []string
 	for _, policy := range netpol.Policies(req) {
 		existing, err := s.clientset.NetworkingV1().NetworkPolicies(policy.Namespace).Get(ctx, policy.Name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
 			if _, err := s.clientset.NetworkingV1().NetworkPolicies(policy.Namespace).Create(ctx, policy, metav1.CreateOptions{}); err != nil {
 				s.logger.Error("failed to create NetworkPolicy", "namespace", policy.Namespace, "name", policy.Name, "error", err)
-				writeError(w, http.StatusInternalServerError, "failed to create NetworkPolicy")
-				return
+				// Don't abort here: the other side's NetworkPolicy may already
+				// have been applied by an earlier iteration, and the caller
+				// needs to know that rather than see a generic failure.
+				applyErrors = append(applyErrors, fmt.Sprintf("namespace %q: failed to create NetworkPolicy: %v", policy.Namespace, err))
+				continue
 			}
+			appliedNamespaces = append(appliedNamespaces, policy.Namespace)
 		case err != nil:
 			s.logger.Error("failed to check for existing NetworkPolicy", "namespace", policy.Namespace, "name", policy.Name, "error", err)
-			writeError(w, http.StatusInternalServerError, "failed to check for existing NetworkPolicy")
-			return
+			applyErrors = append(applyErrors, fmt.Sprintf("namespace %q: failed to check for existing NetworkPolicy: %v", policy.Namespace, err))
+			continue
 		default:
 			// Idempotency: the same isolation request issued twice should
 			// update the existing objects, not create duplicates or error.
 			policy.ResourceVersion = existing.ResourceVersion
 			if _, err := s.clientset.NetworkingV1().NetworkPolicies(policy.Namespace).Update(ctx, policy, metav1.UpdateOptions{}); err != nil {
 				s.logger.Error("failed to update NetworkPolicy", "namespace", policy.Namespace, "name", policy.Name, "error", err)
-				writeError(w, http.StatusInternalServerError, "failed to update NetworkPolicy")
-				return
+				applyErrors = append(applyErrors, fmt.Sprintf("namespace %q: failed to update NetworkPolicy: %v", policy.Namespace, err))
+				continue
 			}
+			appliedNamespaces = append(appliedNamespaces, policy.Namespace)
 		}
 	}
 
-	writeJSON(w, http.StatusOK, isolateResponse{ID: req.ID(), Warnings: warnings})
+	if len(appliedNamespaces) == 0 {
+		// Nothing changed at all — a genuine total failure, not a partial one.
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to apply isolation: %s", strings.Join(applyErrors, "; ")))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, isolateResponse{
+		ID:                req.ID(),
+		AppliedNamespaces: appliedNamespaces,
+		Warnings:          warnings,
+		Errors:            applyErrors,
+	})
 }
 
 // handleIsolateDelete implements DELETE /isolate/{id} — restores prior
